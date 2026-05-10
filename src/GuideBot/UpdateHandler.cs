@@ -1,579 +1,501 @@
-using GuideBot.Helpers;
+using System.Collections.Concurrent;
+using GuideBot.Entities;
 using GuideBot.Services;
-using GuideBot.Scenarios;
 using GuideBot.TelegramBot.Dto;
 using Telegram.Bot;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Polling;
 using Telegram.Bot.Types;
+using Telegram.Bot.Types.Enums;
 using Telegram.Bot.Types.ReplyMarkups;
 
 namespace GuideBot;
 
 public class UpdateHandler : IUpdateHandler
 {
-    private bool isUserRegistered = false;
-    private ToDoUser? currentUser = null;
-    private readonly IUserService _userService;
-    private readonly IToDoService _toDoService;
-    private readonly IToDoListService _toDoListService;
-    private readonly IToDoReportService _toDoReportService;
-    private readonly IScenarioContextRepository _contextRepository;
-    private readonly IEnumerable<IScenario> _scenarios;
-    private readonly CancellationTokenSource _cancellationTokenSource;
-    private const int _pageSize = 5;
-    public UpdateHandler(
-        IUserService userService,
-        IToDoService toDoService,
-        IToDoListService toDoListService,
-        IToDoReportService toDoReportService,
-        IEnumerable<IScenario> scenarios,
-        IScenarioContextRepository contextRepository,
-        CancellationTokenSource cancellationTokenSource)
+    private const string AttractionsButton = "Достопримечательности";
+    private const string MapButton = "Карта города";
+    private const string SearchButton = "Поиск";
+    private const string AboutButton = "О городе";
+    private const string BackButton = "Назад";
+
+    private readonly IGuideUserService _userService;
+    private readonly IGuideCatalogService _guideCatalogService;
+    private readonly ConcurrentDictionary<long, ConversationState> _conversationStates = new();
+
+    public UpdateHandler(IGuideUserService userService, IGuideCatalogService guideCatalogService)
     {
         _userService = userService;
-        _toDoService = toDoService;
-        _toDoListService = toDoListService;
-        _toDoReportService = toDoReportService;
-        _scenarios = scenarios;
-        _contextRepository = contextRepository;
-        _cancellationTokenSource = cancellationTokenSource;
+        _guideCatalogService = guideCatalogService;
     }
 
     public async Task HandleUpdateAsync(ITelegramBotClient botClient, Update update, CancellationToken cancellationToken)
     {
         try
         {
-            if (update.Message?.Text?.Trim() == "/cancel")
+            if (update.CallbackQuery is not null)
             {
-                if (IsUserRegistered())
-                {
-                    await _contextRepository.ResetContext(update.Message.From!.Id, cancellationToken);
-                    await botClient.SendMessage(update.Message.Chat, "Сценарий отменен.", cancellationToken: cancellationToken);
-                }
+                await HandleCallbackQueryAsync(botClient, update.CallbackQuery, cancellationToken);
                 return;
             }
 
-            var scenarioContext = await _contextRepository.GetContext(update.Message.From!.Id, cancellationToken);
-            if (scenarioContext != null)
+            if (update.Message?.Text is null)
             {
-                await ProcessScenario(scenarioContext, botClient, update.Message, cancellationToken);
                 return;
             }
 
-            ReplyKeyboardMarkup keyboard = null;
-            if (!IsUserRegistered())
-            {
-                keyboard = new(
-                new[]
-                {
-                    new KeyboardButton("/start")
-                })
-                { ResizeKeyboard = true };
-            }
-            else
-            {
-                keyboard = new(
-                new[]
-                {
-                    new KeyboardButton("/addtask"),
-                    new KeyboardButton("/show"),
-                    new KeyboardButton("/report")
-                })
-                { ResizeKeyboard = true };
-            }
-
-            if (update.Message?.Text == null && update.CallbackQuery == null) return;
-
-            await (update switch
-            {
-                { Message: { } message } => OnMessage(botClient, update, message, keyboard, cancellationToken),
-                { CallbackQuery: { } callbackQuery } => OnCallbackQuery(botClient, update, callbackQuery, cancellationToken),
-                _ => OnUnknown(update)
-            });
+            await HandleMessageAsync(botClient, update.Message, cancellationToken);
         }
-        catch (ArgumentException ex)
+        catch (Exception ex)
         {
             await HandleErrorAsync(botClient, ex, HandleErrorSource.PollingError, cancellationToken);
         }
-        catch (TaskCountLimitException ex)
-        {
-            await HandleErrorAsync(botClient, ex, HandleErrorSource.PollingError, cancellationToken);
-        }
-        catch (TaskLengthLimitException ex)
-        {
-            await HandleErrorAsync(botClient, ex, HandleErrorSource.PollingError, cancellationToken);
-        }
-        catch (DuplicateTaskException ex)
-        {
-            await HandleErrorAsync(botClient, ex, HandleErrorSource.PollingError, cancellationToken);
-        }
-    }
-
-    private async Task OnMessage(ITelegramBotClient botClient, Update update, Message message, ReplyKeyboardMarkup keyboard, CancellationToken ct)
-    {
-        if (message.Text == null) return;
-
-        var userCommand = message.Text;
-        if (!string.IsNullOrWhiteSpace(userCommand))
-        {
-            switch (userCommand!.Trim())
-            {
-                case "/start":
-                    await StartAsync(botClient, update, keyboard, ct);
-                    break;
-                case "/help":
-                    await HelpAsync(botClient, update, keyboard, ct);
-                    break;
-                case "/info":
-                    await InfoAsync(botClient, update, keyboard, ct);
-                    break;
-                case "/addtask":
-                    var addTaskUser = await _userService.GetUserAsync(message.From!.Id, ct);
-                    if (addTaskUser != null)
-                    {
-                        currentUser = addTaskUser;
-                        isUserRegistered = true;
-                        var addTaskContext = new ScenarioContext(ScenarioType.AddTask);
-                        await ProcessScenario(addTaskContext, botClient, message, ct);
-                    }
-                    else
-                    {
-                        await botClient.SendMessage(message.Chat, "Пожалуйста, сначала зарегистрируйтесь командой /start", replyMarkup: keyboard, cancellationToken: ct);
-                    }
-                    break;
-                case "/show":
-                    var showUser = await _userService.GetUserAsync(message.From!.Id, ct);
-                    if (showUser != null)
-                    {
-                        currentUser = showUser;
-                        isUserRegistered = true;
-                        await ShowListsAsync(botClient, update, ct);
-                    }
-                    else
-                    {
-                        await botClient.SendMessage(message.Chat, "Пожалуйста, сначала зарегистрируйтесь командой /start", replyMarkup: keyboard, cancellationToken: ct);
-                    }
-                    break;
-                case string findtaskInput when findtaskInput.Contains("/find") && findtaskInput.Length > 6:
-                    var findUser = await _userService.GetUserAsync(message.From!.Id, ct);
-                    if (findUser != null)
-                    {
-                        currentUser = findUser;
-                        isUserRegistered = true;
-                        await FindTaskByPrefixAsync(findtaskInput.Substring(6), botClient, update, keyboard, ct);
-                    }
-                    break;
-                case "/report":
-                    var reportUser = await _userService.GetUserAsync(message.From!.Id, ct);
-                    if (reportUser != null)
-                    {
-                        currentUser = reportUser;
-                        isUserRegistered = true;
-                        await ShowUserStatsAsync(botClient, update, keyboard, ct);
-                    }
-                    else
-                    {
-                        await botClient.SendMessage(message.Chat, "Пожалуйста, сначала зарегистрируйтесь командой /start", replyMarkup: keyboard, cancellationToken: ct);
-                    }
-                    break;
-                case "/cancel":
-                    if (IsUserRegistered())
-                    {
-                        await _contextRepository.ResetContext(update.Message.From!.Id, ct);
-                    }
-                    break;
-                case "/exit":
-                    await botClient.SendMessage(update.Message.Chat, $"Завершение работы...", cancellationToken: ct);
-                    _cancellationTokenSource.Cancel();
-                    break;
-                default:
-                    await botClient.SendMessage(update.Message.Chat, "Неверная команда! Попробуйте заново!", replyMarkup: keyboard, cancellationToken: ct);
-                    break;
-            }
-        }
-    }
-
-    private async Task OnCallbackQuery(ITelegramBotClient botClient, Update update, CallbackQuery query, CancellationToken ct)
-    {
-        var callbackUser = await _userService.GetUserAsync(query.From!.Id, ct);
-        if (callbackUser == null)
-        {
-            return;
-        }
-
-        currentUser = callbackUser;
-        isUserRegistered = true;
-
-        var callbackDto = CallbackDto.FromString(query.Data!);
-
-        switch (callbackDto.Action)
-        {
-            case "show":
-                var toDoListCallback = PagedListCallbackDto.FromString(query.Data!);
-                await ShowTasksByListAsync(botClient, update, toDoListCallback.ToDoListId, toDoListCallback.Page, ct);
-                break;
-            case "showtask":
-                var toDoItemCallback = ToDoItemCallbackDto.FromString(query.Data!);
-                await ShowTaskAsync(botClient, update, toDoItemCallback.ToDoItemId, ct);
-                break;
-            case "completetask":
-                var completeTaskCallback = ToDoItemCallbackDto.FromString(query.Data!);
-                await CompleteTaskAsync(botClient, update, completeTaskCallback.ToDoItemId, ct);
-                break;
-            case "deletetask":
-                var deleteTaskCallback = ToDoItemCallbackDto.FromString(query.Data!);
-                var deleteTaskContext = await _contextRepository.GetContext(query.From.Id, ct);
-                if (deleteTaskContext != null && deleteTaskContext.CurrentStep == "Approve")
-                {
-                    deleteTaskContext.Data["CallbackQueryData"] = query.Data;
-                    await _contextRepository.SetContext(query.From.Id, deleteTaskContext, ct);
-                    var scenario = GetScenario(deleteTaskContext.CurrentScenario);
-                    var result = await scenario.HandleMessageAsync(botClient, deleteTaskContext, query.Message!, ct);
-                    if (result == ScenarioResult.Completed)
-                    {
-                        await _contextRepository.ResetContext(query.From.Id, ct);
-                    }
-                }
-                else
-                {
-                    var newDeleteTaskContext = new ScenarioContext(ScenarioType.DeleteTask);
-                    newDeleteTaskContext.Data["CallbackQueryData"] = query.Data;
-                    await ProcessScenario(newDeleteTaskContext, botClient, query.Message!, ct);
-                }
-                break;
-            case "show_completed":
-                var showCompletedCallback = PagedListCallbackDto.FromString(query.Data!);
-                await ShowCompletedTasksAsync(botClient, update, showCompletedCallback.ToDoListId, showCompletedCallback.Page, ct);
-                break;
-            case "selectlist":
-                var selectListContext = await _contextRepository.GetContext(query.From!.Id, ct);
-                if (selectListContext != null)
-                {
-                    selectListContext.Data["CallbackQueryData"] = query.Data;
-                    await _contextRepository.SetContext(query.From.Id, selectListContext, ct);
-                    var scenario = GetScenario(selectListContext.CurrentScenario);
-                    var result = await scenario.HandleMessageAsync(botClient, selectListContext, query.Message!, ct);
-                    if (result == ScenarioResult.Completed)
-                    {
-                        await _contextRepository.ResetContext(query.From.Id, ct);
-                    }
-                    else
-                    {
-                        await _contextRepository.SetContext(query.From.Id, selectListContext, ct);
-                    }
-                }
-                break;
-            case "deletelist":
-                var callbackData = query.Data;
-                var deleteListContext = await _contextRepository.GetContext(query.From.Id, ct);
-                if (deleteListContext != null && deleteListContext.CurrentStep == "Approve")
-                {
-                    deleteListContext.Data["CallbackQueryData"] = callbackData;
-                    await _contextRepository.SetContext(query.From.Id, deleteListContext, ct);
-                    var scenario = GetScenario(deleteListContext.CurrentScenario);
-                    var result = await scenario.HandleMessageAsync(botClient, deleteListContext, query.Message!, ct);
-                    if (result == ScenarioResult.Completed)
-                    {
-                        await _contextRepository.ResetContext(query.From.Id, ct);
-                    }
-                }
-                else
-                {
-                    var newDeleteContext = new ScenarioContext(ScenarioType.DeleteList);
-                    newDeleteContext.Data["CallbackQueryData"] = callbackData;
-                    await ProcessScenario(newDeleteContext, botClient, query.Message!, ct);
-                }
-                break;
-            case "addlist":
-                var addListContext = new ScenarioContext(ScenarioType.AddList);
-                await ProcessScenario(addListContext, botClient, query.Message!, ct);
-                break;
-            case "yes":
-            case "no":
-                var approveContext = await _contextRepository.GetContext(query.From.Id, ct);
-                if (approveContext != null)
-                {
-                    approveContext.Data["CallbackQueryData"] = query.Data;
-                    await _contextRepository.SetContext(query.From.Id, approveContext, ct);
-                    var scenario = GetScenario(approveContext.CurrentScenario);
-                    var result = await scenario.HandleMessageAsync(botClient, approveContext, query.Message!, ct);
-                    if (result == ScenarioResult.Completed)
-                    {
-                        await _contextRepository.ResetContext(query.From.Id, ct);
-                    }
-                }
-                break;
-        }
-
-        await botClient.AnswerCallbackQuery(query.Id, cancellationToken: ct);
-    }
-
-    private Task OnUnknown(Update update)
-    {
-        return Task.CompletedTask;
-    }
-
-    async Task StartAsync(ITelegramBotClient botClient, Update update, ReplyKeyboardMarkup keyboard, CancellationToken token)
-    {
-        currentUser = await _userService.GetUserAsync(update!.Message!.From!.Id!, token);
-        if (currentUser is null) currentUser = await _userService.RegisterUserAsync(update.Message.From.Id, update!.Message!.From!.Username!, token);
-
-        await botClient.SendMessage(update.Message.Chat, $"Добро пожаловать в Кызыл! Выбери действие: [Меню]: [Достопримечательности] [Карта города] [Поиск] [О городе]", replyMarkup: keyboard, cancellationToken: token);
-    }
-
-    bool IsUserRegistered()
-    {
-        if (currentUser is not null && !string.IsNullOrWhiteSpace(currentUser.TelegramUserName))
-            isUserRegistered = true;
-
-        return isUserRegistered;
-    }
-
-    async Task AttractionsAsync(ITelegramBotClient botClient, Update update, ReplyKeyboardMarkup keyboard, CancellationToken token)
-    {
-        string helpCommandText = "Для работы с программой необходимо ввести одну из команд: \n/start - для старта работы программы\n/help - отображает краткую справочную информацию о том, как пользоваться программой\n/info - предоставляет информацию о версии программы и дате её создания\n/addtask - добавляет задачу в список. Пример: /addtask Новая задача\n/show - отображает списки задач для выбора\n/report - вывод информации о задачах пользователя\n/find - возвращает все задачи пользователя, которые начинаются на введенный префикс. Пример команды: /find Имя\n/cancel - отмена текущего сценария\n/exit - для выхода из программы\n\nДля управления задачами используйте кнопки в интерфейсе.\nЕсли пользователь не зарегистрирован, то ему доступны только команды /help /info! Для регистрации необходимо ввести команду /start";
-        await botClient.SendMessage(update.Message.Chat, helpCommandText, replyMarkup: keyboard, cancellationToken: token);
-    }
-
-    async Task MapAsync(ITelegramBotClient botClient, Update update, ReplyKeyboardMarkup keyboard, CancellationToken token)
-    {
-        string infoCommandText = "Dерсия программы 1.0\nДата создания 23.11.2025";
-        await botClient.SendMessage(update.Message.Chat, infoCommandText, replyMarkup: keyboard, cancellationToken: token);
-    }
-
-    async Task ShowListsAsync(ITelegramBotClient botClient, Update update, CancellationToken token)
-    {
-        var lists = await _toDoListService.GetUserLists(currentUser!.UserId, token);
-
-        var buttons = new List<InlineKeyboardButton>
-        {
-            InlineKeyboardButton.WithCallbackData("📌Без списка", new PagedListCallbackDto("show", null, 0).ToString())
-        };
-
-        foreach (var list in lists)
-        {
-            buttons.Add(InlineKeyboardButton.WithCallbackData(list.Name, new PagedListCallbackDto("show", list.Id, 0).ToString()));
-        }
-
-        buttons.Add(InlineKeyboardButton.WithCallbackData("🆕Добавить", "addlist"));
-        buttons.Add(InlineKeyboardButton.WithCallbackData("❌Удалить", "deletelist"));
-
-        var keyboard = new InlineKeyboardMarkup(buttons.Select(b => new[] { b }));
-        await botClient.SendMessage(update.Message.Chat, "Выберите список", replyMarkup: keyboard, cancellationToken: token);
-    }
-
-    async Task ShowTasksByListAsync(ITelegramBotClient botClient, Update update, Guid? listId, int page, CancellationToken token)
-    {
-        var allTasks = await _toDoService.GetByUserIdAndList(currentUser!.UserId, listId, token);
-        var activeTasks = allTasks.Where(t => t.State == ToDoItemState.Active).ToList();
-
-        string listName = listId == null ? "Без списка" : (await _toDoListService.Get(listId.Value, token))?.Name ?? "Неизвестный список";
-
-        var callbackData = new List<KeyValuePair<string, string>>();
-        foreach (var task in activeTasks)
-        {
-            callbackData.Add(new KeyValuePair<string, string>(
-                $"({task.State}){task.Name}",
-                new ToDoItemCallbackDto("showtask", task.Id).ToString()
-            ));
-        }
-
-        var pagedListDto = new PagedListCallbackDto("show", listId, page);
-        var keyboard = BuildPagedButtons(callbackData, pagedListDto);
-
-        var messageText = activeTasks.Any() ? $"Задачи списка \"{listName}\":" : "Список задач пуст";
-
-        if (update.CallbackQuery != null)
-        {
-            await botClient.EditMessageText(update.CallbackQuery.Message!.Chat.Id, update.CallbackQuery.Message.MessageId, messageText, replyMarkup: keyboard, cancellationToken: token);
-        }
-        else
-        {
-            await botClient.SendMessage(update.Message.Chat, messageText, replyMarkup: keyboard, cancellationToken: token);
-        }
-    }
-
-    async Task PrintTasksAsync(ITelegramBotClient botClient, Update update, IReadOnlyList<ToDoItem> tasks, string message, CancellationToken token)
-    {
-        if (tasks.Any())
-        {
-            await botClient.SendMessage(update.Message.Chat, message, cancellationToken: token);
-            for (var i = 1; i <= tasks.Count(); i++)
-            {
-                await botClient.SendMessage(update.Message.Chat, $"{i} - ({tasks[i - 1].State}){tasks[i - 1].Name} - {tasks[i - 1].CreatedAt} - '{tasks[i - 1].Id}'", cancellationToken: token);
-            }
-        }
-        else
-        {
-            await botClient.SendMessage(update.Message.Chat, "Список задач пуст", cancellationToken: token);
-        }
-    }
-
-    async Task ShowUserStatsAsync(ITelegramBotClient botClient, Update update, ReplyKeyboardMarkup keyboard, CancellationToken token)
-    {
-        var stats = await _toDoReportService.GetUserStatsAsync(currentUser!.UserId, token);
-        await botClient.SendMessage(update.Message.Chat, $"Статистика по задачам на {stats.generatedAt}. Всего: {stats.total}; Завершенных: {stats.completed}; Активных: {stats.active};", replyMarkup: keyboard, cancellationToken: token);
-    }
-
-    async Task FindTaskByPrefixAsync(string namePrefix, ITelegramBotClient botClient, Update update, ReplyKeyboardMarkup keyboard, CancellationToken token)
-    {
-        if (string.IsNullOrWhiteSpace(namePrefix)) return;
-
-        var tasks = await _toDoService.FindAsync(currentUser!, namePrefix, token);
-
-        await PrintTasksAsync(botClient, update, tasks, "Вот ваш список задач:", token);
     }
 
     public Task HandleErrorAsync(ITelegramBotClient botClient, Exception exception, HandleErrorSource source, CancellationToken cancellationToken)
     {
-        Console.WriteLine($"HandleError: {exception})");
+        Console.WriteLine($"HandleError: {exception}");
         return Task.CompletedTask;
     }
 
-    public IScenario GetScenario(ScenarioType scenarioType)
+    private async Task HandleMessageAsync(ITelegramBotClient botClient, Message message, CancellationToken cancellationToken)
     {
-        var scenario = _scenarios.FirstOrDefault(s => s.CanHandle(scenarioType));
-        if (scenario == null)
+        var text = message.Text!.Trim();
+        var telegramUserId = message.From!.Id;
+
+        if (text.Equals("/start", StringComparison.OrdinalIgnoreCase))
         {
-            throw new Exception($"Сценарий не найден");
-        }
-        return scenario;
-    }
-
-    public async Task ProcessScenario(ScenarioContext context, ITelegramBotClient botClient, Message msg, CancellationToken ct)
-    {
-        var scenario = GetScenario(context.CurrentScenario);
-        var result = await scenario.HandleMessageAsync(botClient, context, msg, ct);
-
-        if (result == ScenarioResult.Completed)
-        {
-            await _contextRepository.ResetContext(msg.From!.Id, ct);
-        }
-        else
-        {
-            await _contextRepository.SetContext(msg.From!.Id, context, ct);
-        }
-    }
-
-    private InlineKeyboardMarkup BuildPagedButtons(IReadOnlyList<KeyValuePair<string, string>> callbackData, PagedListCallbackDto listDto)
-    {
-        var totalPages = (int)Math.Ceiling((double)callbackData.Count / _pageSize);
-        var pagedItems = callbackData.GetBatchByNumber(_pageSize, listDto.Page).ToList();
-
-        var buttons = new List<InlineKeyboardButton>();
-        foreach (var item in pagedItems)
-        {
-            buttons.Add(InlineKeyboardButton.WithCallbackData(item.Key, item.Value));
-        }
-
-        var navigationButtons = new List<InlineKeyboardButton>();
-        if (listDto.Page > 0)
-        {
-            navigationButtons.Add(InlineKeyboardButton.WithCallbackData("⬅️", new PagedListCallbackDto(listDto.Action, listDto.ToDoListId, listDto.Page - 1).ToString()));
-        }
-        if (listDto.Page < totalPages - 1)
-        {
-            navigationButtons.Add(InlineKeyboardButton.WithCallbackData("➡️", new PagedListCallbackDto(listDto.Action, listDto.ToDoListId, listDto.Page + 1).ToString()));
-        }
-
-        var keyboard = new List<IEnumerable<InlineKeyboardButton>>();
-        keyboard.AddRange(buttons.Select(b => new[] { b }));
-
-        if (navigationButtons.Count > 0)
-        {
-            keyboard.Add(navigationButtons);
-        }
-
-        if (listDto.Action == "show")
-        {
-            keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("☑️Посмотреть выполненные", new PagedListCallbackDto("show_completed", listDto.ToDoListId, 0).ToString()) });
-        }
-
-        return new InlineKeyboardMarkup(keyboard);
-    }
-
-    private async Task ShowTaskAsync(ITelegramBotClient botClient, Update update, Guid toDoItemId, CancellationToken token)
-    {
-        var task = await _toDoService.Get(toDoItemId, token);
-        if (task == null)
-        {
-            await botClient.SendMessage(update.CallbackQuery!.Message!.Chat.Id, "Задача не найдена", cancellationToken: token);
+            await RegisterUserIfNeededAsync(message.From, cancellationToken);
+            _conversationStates.TryRemove(telegramUserId, out _);
+            await SendMainMenuAsync(botClient, message.Chat.Id, cancellationToken);
             return;
         }
 
-        var buttons = new List<InlineKeyboardButton>
+        if (text.Equals("/attractions", StringComparison.OrdinalIgnoreCase) || text == AttractionsButton)
         {
-            InlineKeyboardButton.WithCallbackData("✅Выполнить", new ToDoItemCallbackDto("completetask", task.Id).ToString()),
-            InlineKeyboardButton.WithCallbackData("❌Удалить", new ToDoItemCallbackDto("deletetask", task.Id).ToString())
+            _conversationStates.TryRemove(telegramUserId, out _);
+            await SendCategoryMenuAsync(botClient, message.Chat.Id, cancellationToken);
+            return;
+        }
+
+        if (text.Equals("/map", StringComparison.OrdinalIgnoreCase) || text == MapButton)
+        {
+            _conversationStates.TryRemove(telegramUserId, out _);
+            await SendCityMapAsync(botClient, message.Chat.Id, cancellationToken);
+            return;
+        }
+
+        if (text.Equals("/search", StringComparison.OrdinalIgnoreCase) || text == SearchButton)
+        {
+            _conversationStates[telegramUserId] = ConversationState.AwaitingSearchQuery;
+            await botClient.SendMessage(
+                message.Chat.Id,
+                "Введите название места для поиска:",
+                replyMarkup: BuildBackKeyboard(),
+                cancellationToken: cancellationToken);
+            return;
+        }
+
+        if (text.Equals("/about", StringComparison.OrdinalIgnoreCase) || text == AboutButton)
+        {
+            _conversationStates.TryRemove(telegramUserId, out _);
+            await SendCityInfoAsync(botClient, message.Chat.Id, cancellationToken);
+            return;
+        }
+
+        if (text == BackButton)
+        {
+            _conversationStates.TryRemove(telegramUserId, out _);
+            await SendMainMenuAsync(botClient, message.Chat.Id, cancellationToken);
+            return;
+        }
+
+        if (_conversationStates.TryGetValue(telegramUserId, out var state) && state == ConversationState.AwaitingSearchQuery)
+        {
+            _conversationStates.TryRemove(telegramUserId, out _);
+            await SendSearchResultsAsync(botClient, message.Chat.Id, text, cancellationToken);
+            return;
+        }
+
+        await botClient.SendMessage(
+            message.Chat.Id,
+            "Выбери действие через меню или начни с команды /start.",
+            replyMarkup: BuildMainMenuKeyboard(),
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task HandleCallbackQueryAsync(ITelegramBotClient botClient, CallbackQuery callbackQuery, CancellationToken cancellationToken)
+    {
+        if (callbackQuery.Data is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var callbackData = GuideCallbackData.Parse(callbackQuery.Data);
+
+            switch (callbackData.Action)
+            {
+                case GuideCallbackAction.ShowCategories:
+                    await EditMessageAsync(
+                        botClient,
+                        callbackQuery,
+                        "Выбери категорию:",
+                        BuildCategoryKeyboard(await _guideCatalogService.GetCategoriesAsync(cancellationToken)),
+                        cancellationToken);
+                    break;
+                case GuideCallbackAction.ShowCategoryPlaces:
+                    if (Guid.TryParse(callbackData.Payload, out var categoryId))
+                    {
+                        await ShowCategoryAttractionsAsync(botClient, callbackQuery, categoryId, cancellationToken);
+                    }
+                    break;
+                case GuideCallbackAction.ShowAttraction:
+                    if (Guid.TryParse(callbackData.Payload, out var attractionId))
+                    {
+                        await SendAttractionCardAsync(botClient, callbackQuery.Message!.Chat.Id, attractionId, cancellationToken);
+                    }
+                    break;
+                case GuideCallbackAction.ShowSearchPrompt:
+                    _conversationStates[callbackQuery.From.Id] = ConversationState.AwaitingSearchQuery;
+                    await EditMessageAsync(
+                        botClient,
+                        callbackQuery,
+                        "Введите название места для поиска:",
+                        BuildInlineBackToMainKeyboard(),
+                        cancellationToken);
+                    break;
+                case GuideCallbackAction.BackToMainMenu:
+                    await EditMessageAsync(
+                        botClient,
+                        callbackQuery,
+                        "Добро пожаловать в Кызыл! Выбери действие:",
+                        BuildInlineMainMenuKeyboard(),
+                        cancellationToken);
+                    await botClient.SendMessage(
+                        callbackQuery.Message!.Chat.Id,
+                        "Главное меню:",
+                        replyMarkup: BuildMainMenuKeyboard(),
+                        cancellationToken: cancellationToken);
+                    break;
+            }
+        }
+        finally
+        {
+            await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);
+        }
+    }
+
+    private async Task RegisterUserIfNeededAsync(User telegramUser, CancellationToken cancellationToken)
+    {
+        var existingUser = await _userService.GetUserAsync(telegramUser.Id, cancellationToken);
+        if (existingUser is not null)
+        {
+            return;
+        }
+
+        await _userService.RegisterUserAsync(
+            telegramUser.Id,
+            telegramUser.Username ?? telegramUser.FirstName,
+            GuideUserRole.Guest,
+            cancellationToken);
+    }
+
+    private async Task SendMainMenuAsync(ITelegramBotClient botClient, ChatId chatId, CancellationToken cancellationToken)
+    {
+        await botClient.SendMessage(
+            chatId,
+            "Добро пожаловать в Кызыл! Выбери действие:",
+            replyMarkup: BuildMainMenuKeyboard(),
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task SendCategoryMenuAsync(ITelegramBotClient botClient, ChatId chatId, CancellationToken cancellationToken)
+    {
+        var categories = await _guideCatalogService.GetCategoriesAsync(cancellationToken);
+        await botClient.SendMessage(
+            chatId,
+            "Выбери категорию:",
+            replyMarkup: BuildCategoryKeyboard(categories),
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task SendCityMapAsync(ITelegramBotClient botClient, ChatId chatId, CancellationToken cancellationToken)
+    {
+        var cityInfo = await _guideCatalogService.GetCityInfoAsync(cancellationToken);
+        await botClient.SendMessage(
+            chatId,
+            "Карта Кызыла с основными достопримечательностями:",
+            replyMarkup: new InlineKeyboardMarkup(
+                new[]
+                {
+                    new[]
+                    {
+                        InlineKeyboardButton.WithUrl("Открыть в Картах", cityInfo.MapUrl)
+                    },
+                    new[]
+                    {
+                        InlineKeyboardButton.WithCallbackData("Назад", GuideCallbackData.Create(GuideCallbackAction.BackToMainMenu))
+                    }
+                }),
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task SendCityInfoAsync(ITelegramBotClient botClient, ChatId chatId, CancellationToken cancellationToken)
+    {
+        var cityInfo = await _guideCatalogService.GetCityInfoAsync(cancellationToken);
+        var message = $"{cityInfo.Title}\n\n{cityInfo.Description}";
+
+        await botClient.SendMessage(
+            chatId,
+            message,
+            replyMarkup: BuildInlineBackToMainKeyboard(),
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task SendSearchResultsAsync(ITelegramBotClient botClient, ChatId chatId, string query, CancellationToken cancellationToken)
+    {
+        var results = await _guideCatalogService.SearchAttractionsAsync(query, cancellationToken);
+        if (results.Count == 0)
+        {
+            await botClient.SendMessage(
+                chatId,
+                $"По запросу '{query}' ничего не найдено.",
+                replyMarkup: BuildInlineSearchEmptyKeyboard(),
+                cancellationToken: cancellationToken);
+            return;
+        }
+
+        await botClient.SendMessage(
+            chatId,
+            $"Найдено по запросу '{query}':",
+            replyMarkup: BuildAttractionsKeyboard(results, includeSearchPromptButton: true),
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task ShowCategoryAttractionsAsync(
+        ITelegramBotClient botClient,
+        CallbackQuery callbackQuery,
+        Guid categoryId,
+        CancellationToken cancellationToken)
+    {
+        var category = await _guideCatalogService.GetCategoryAsync(categoryId, cancellationToken);
+        var attractions = await _guideCatalogService.GetAttractionsByCategoryAsync(categoryId, cancellationToken);
+
+        if (category is null)
+        {
+            await EditMessageAsync(
+                botClient,
+                callbackQuery,
+                "Категория не найдена.",
+                BuildInlineBackToMainKeyboard(),
+                cancellationToken);
+            return;
+        }
+
+        var message = attractions.Count == 0
+            ? $"В категории \"{category.Name}\" пока нет мест."
+            : $"{category.Name}\n{category.Description}";
+
+        await EditMessageAsync(
+            botClient,
+            callbackQuery,
+            message,
+            BuildAttractionsKeyboard(attractions, includeSearchPromptButton: false, includeCategoryBackButton: true),
+            cancellationToken);
+    }
+
+    private async Task SendAttractionCardAsync(
+        ITelegramBotClient botClient,
+        ChatId chatId,
+        Guid attractionId,
+        CancellationToken cancellationToken)
+    {
+        var attraction = await _guideCatalogService.GetAttractionAsync(attractionId, cancellationToken);
+        if (attraction is null)
+        {
+            await botClient.SendMessage(
+                chatId,
+                "Карточка места не найдена.",
+                replyMarkup: BuildInlineBackToMainKeyboard(),
+                cancellationToken: cancellationToken);
+            return;
+        }
+
+        var text = $"{attraction.Name}\n\n{attraction.ShortDescription}\n\n{attraction.FullDescription}\n\nАдрес: {attraction.Address}";
+        var keyboard = new InlineKeyboardMarkup(
+            new[]
+            {
+                new[]
+                {
+                    InlineKeyboardButton.WithUrl("Открыть на карте", attraction.MapUrl)
+                },
+                new[]
+                {
+                    InlineKeyboardButton.WithCallbackData("К категориям", GuideCallbackData.Create(GuideCallbackAction.ShowCategories)),
+                    InlineKeyboardButton.WithCallbackData("В меню", GuideCallbackData.Create(GuideCallbackAction.BackToMainMenu))
+                }
+            });
+
+        try
+        {
+            await botClient.SendPhoto(
+                chatId,
+                InputFile.FromUri(attraction.PhotoUrl),
+                caption: text,
+                replyMarkup: keyboard,
+                cancellationToken: cancellationToken);
+        }
+        catch (ApiRequestException ex) when (
+            ex.Message.Contains("failed to get HTTP URL content", StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("wrong type of the web page content", StringComparison.OrdinalIgnoreCase))
+        {
+            var fallbackText = $"{text}\n\nФото: {attraction.PhotoUrl}";
+            await botClient.SendMessage(
+                chatId,
+                fallbackText,
+                replyMarkup: keyboard,
+                cancellationToken: cancellationToken);
+        }
+    }
+
+    private static ReplyKeyboardMarkup BuildMainMenuKeyboard()
+    {
+        return new ReplyKeyboardMarkup(
+            new[]
+            {
+                new[] { new KeyboardButton(AttractionsButton), new KeyboardButton(MapButton) },
+                new[] { new KeyboardButton(SearchButton), new KeyboardButton(AboutButton) }
+            })
+        {
+            ResizeKeyboard = true
         };
-
-        var keyboard = new InlineKeyboardMarkup(buttons.Select(b => new[] { b }));
-        var message = $"Задача: {task.Name}\nСтатус: {task.State}\nСоздана: {task.CreatedAt}\nДедлайн: {task.Deadline}";
-
-        if (update.CallbackQuery != null)
-        {
-            await botClient.EditMessageText(update.CallbackQuery.Message!.Chat.Id, update.CallbackQuery.Message.MessageId, message, replyMarkup: keyboard, cancellationToken: token);
-        }
-        else
-        {
-            await botClient.SendMessage(update.Message!.Chat, message, replyMarkup: keyboard, cancellationToken: token);
-        }
     }
 
-    private async Task CompleteTaskAsync(ITelegramBotClient botClient, Update update, Guid toDoItemId, CancellationToken token)
+    private static ReplyKeyboardMarkup BuildBackKeyboard()
     {
-        await _toDoService.MarkAsCompletedAsync(toDoItemId, token);
-
-        var listId = (await _toDoService.Get(toDoItemId, token))?.List?.Id;
-        var callbackData = new List<KeyValuePair<string, string>>();
-        var tasks = await _toDoService.GetByUserIdAndList(currentUser!.UserId, listId, token);
-        var activeTasks = tasks.Where(t => t.State == ToDoItemState.Active).ToList();
-
-        foreach (var task in activeTasks)
+        return new ReplyKeyboardMarkup(new[] { new[] { new KeyboardButton(BackButton) } })
         {
-            callbackData.Add(new KeyValuePair<string, string>(
-                $"({task.State}){task.Name}",
-                new ToDoItemCallbackDto("showtask", task.Id).ToString()
-            ));
-        }
-
-        var pagedListDto = new PagedListCallbackDto("show", listId, 0);
-        var keyboard = BuildPagedButtons(callbackData, pagedListDto);
-
-        string listName = listId == null ? "Без списка" : (await _toDoListService.Get(listId.Value, token))?.Name ?? "Неизвестный список";
-        var messageText = activeTasks.Any() ? $"Задачи списка \"{listName}\":" : "Список задач пуст";
-
-        await botClient.EditMessageText(update.CallbackQuery!.Message!.Chat.Id, update.CallbackQuery.Message.MessageId, messageText, replyMarkup: keyboard, cancellationToken: token);
+            ResizeKeyboard = true
+        };
     }
 
-    private async Task ShowCompletedTasksAsync(ITelegramBotClient botClient, Update update, Guid? listId, int page, CancellationToken token)
+    private static InlineKeyboardMarkup BuildCategoryKeyboard(IReadOnlyList<AttractionCategory> categories)
     {
-        var allTasks = await _toDoService.GetByUserIdAndList(currentUser!.UserId, listId, token);
-        var completedTasks = allTasks.Where(t => t.State == ToDoItemState.Completed).ToList();
+        var buttons = categories
+            .Select(category => new[]
+            {
+                InlineKeyboardButton.WithCallbackData(
+                    category.Name,
+                    GuideCallbackData.Create(GuideCallbackAction.ShowCategoryPlaces, category.Id.ToString()))
+            })
+            .ToList();
 
-        string listName = listId == null ? "Без списка" : (await _toDoListService.Get(listId.Value, token))?.Name ?? "Неизвестный список";
-
-        var callbackData = new List<KeyValuePair<string, string>>();
-        foreach (var task in completedTasks)
+        buttons.Add(new[]
         {
-            callbackData.Add(new KeyValuePair<string, string>(
-                $"({task.State}){task.Name}",
-                new ToDoItemCallbackDto("showtask", task.Id).ToString()
-            ));
+            InlineKeyboardButton.WithCallbackData("Назад", GuideCallbackData.Create(GuideCallbackAction.BackToMainMenu))
+        });
+
+        return new InlineKeyboardMarkup(buttons);
+    }
+
+    private static InlineKeyboardMarkup BuildAttractionsKeyboard(
+        IReadOnlyList<Attraction> attractions,
+        bool includeSearchPromptButton,
+        bool includeCategoryBackButton = false)
+    {
+        var buttons = attractions
+            .Select(attraction => new[]
+            {
+                InlineKeyboardButton.WithCallbackData(
+                    attraction.Name,
+                    GuideCallbackData.Create(GuideCallbackAction.ShowAttraction, attraction.Id.ToString()))
+            })
+            .ToList();
+
+        if (includeSearchPromptButton)
+        {
+            buttons.Add(new[]
+            {
+                InlineKeyboardButton.WithCallbackData("Новый поиск", GuideCallbackData.Create(GuideCallbackAction.ShowSearchPrompt))
+            });
         }
 
-        var pagedListDto = new PagedListCallbackDto("show_completed", listId, page);
-        var keyboard = BuildPagedButtons(callbackData, pagedListDto);
-
-        var messageText = completedTasks.Any() ? $"Завершенные задачи списка \"{listName}\":" : "Задач нет";
-
-        if (update.CallbackQuery != null)
+        if (includeCategoryBackButton)
         {
-            await botClient.EditMessageText(update.CallbackQuery.Message!.Chat.Id, update.CallbackQuery.Message.MessageId, messageText, replyMarkup: keyboard, cancellationToken: token);
+            buttons.Add(new[]
+            {
+                InlineKeyboardButton.WithCallbackData("К категориям", GuideCallbackData.Create(GuideCallbackAction.ShowCategories))
+            });
         }
-        else
+
+        buttons.Add(new[]
         {
-            await botClient.SendMessage(update.Message.Chat, messageText, replyMarkup: keyboard, cancellationToken: token);
-        }
+            InlineKeyboardButton.WithCallbackData("Назад", GuideCallbackData.Create(GuideCallbackAction.BackToMainMenu))
+        });
+
+        return new InlineKeyboardMarkup(buttons);
+    }
+
+    private static InlineKeyboardMarkup BuildInlineBackToMainKeyboard()
+    {
+        return new InlineKeyboardMarkup(
+            new[]
+            {
+                new[]
+                {
+                    InlineKeyboardButton.WithCallbackData("Назад", GuideCallbackData.Create(GuideCallbackAction.BackToMainMenu))
+                }
+            });
+    }
+
+    private static InlineKeyboardMarkup BuildInlineMainMenuKeyboard()
+    {
+        return new InlineKeyboardMarkup(
+            new[]
+            {
+                new[]
+                {
+                    InlineKeyboardButton.WithCallbackData("Достопримечательности", GuideCallbackData.Create(GuideCallbackAction.ShowCategories)),
+                    InlineKeyboardButton.WithCallbackData("Поиск", GuideCallbackData.Create(GuideCallbackAction.ShowSearchPrompt))
+                }
+            });
+    }
+
+    private static InlineKeyboardMarkup BuildInlineSearchEmptyKeyboard()
+    {
+        return new InlineKeyboardMarkup(
+            new[]
+            {
+                new[]
+                {
+                    InlineKeyboardButton.WithCallbackData("Повторить поиск", GuideCallbackData.Create(GuideCallbackAction.ShowSearchPrompt))
+                },
+                new[]
+                {
+                    InlineKeyboardButton.WithCallbackData("Назад", GuideCallbackData.Create(GuideCallbackAction.BackToMainMenu))
+                }
+            });
+    }
+
+    private static async Task EditMessageAsync(
+        ITelegramBotClient botClient,
+        CallbackQuery callbackQuery,
+        string text,
+        InlineKeyboardMarkup replyMarkup,
+        CancellationToken cancellationToken)
+    {
+        await botClient.EditMessageText(
+            callbackQuery.Message!.Chat.Id,
+            callbackQuery.Message.MessageId,
+            text,
+            replyMarkup: replyMarkup,
+            cancellationToken: cancellationToken);
+    }
+
+    private enum ConversationState
+    {
+        AwaitingSearchQuery
     }
 }

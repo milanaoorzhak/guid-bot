@@ -1,126 +1,56 @@
 ﻿using GuideBot;
-using GuideBot.BackgroundTasks;
 using GuideBot.DataAccess;
-using GuideBot.Entities;
 using GuideBot.Infrastructure.DataAccess;
 using GuideBot.Services;
-using GuideBot.Scenarios;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 
-var token = Environment.GetEnvironmentVariable("TUVAN_GUIDE_BOT_TOKEN") ?? throw new Exception("Bot token not found.");
+var token = Environment.GetEnvironmentVariable("TUVAN_GUIDE_BOT_TOKEN")
+    ?? throw new Exception("Bot token not found.");
 
-var commands = new List<ToDoCommand>()
+var commands = new List<BotCommand>
 {
-    new ToDoCommand()
-    {
-        Name = "/start",
-        Description = "для старта работы программы"
-    },
-    new ToDoCommand()
-    {
-        Name = "/attractions",
-        Description = "Достопримечательности"
-    },
-    new ToDoCommand()
-    {
-        Name = "/map",
-        Description = "Карта города"
-    },
-    new ToDoCommand()
-    {
-        Name = "/search",
-        Description = "Поиск"
-    },
-    new ToDoCommand()
-    {
-        Name = "/show",
-        Description = "отображает списки задач для выбора"
-    },
-    new ToDoCommand()
-    {
-        Name = "/report",
-        Description = "вывод информации о задачах пользователя. Пример вывода: Статистика по задачам на 01.01.2025 00:00:00. Всего: 10; Завершенных: 7; Активных: 3;"
-    },
-    new ToDoCommand()
-    {
-        Name = "/find",
-        Description = "возвращает все задачи пользователя, которые начинаются на введенный префикс. Пример команды: /find Имя"
-    },
-    new ToDoCommand()
-    {
-        Name = "/exit",
-        Description = "для выхода из программы"
-    }
+    new() { Command = "start", Description = "Открыть главное меню" },
+    new() { Command = "attractions", Description = "Показать достопримечательности" },
+    new() { Command = "map", Description = "Показать карту города" },
+    new() { Command = "search", Description = "Поиск места по названию" },
+    new() { Command = "about", Description = "Информация о Кызыле" }
 };
 
-var settings = new ToDoSettings();
 using var cts = new CancellationTokenSource();
 
-var connectionString = "Host=localhost;Port=5432;Database=ToDoListDb;Username=postgres;Password=password";
+var connectionString = "Host=localhost;Port=5432;Database=tuva_guide_bot;Username=admin;Password=admin1234!";
+var dataContextFactory = new GuideDataContextFactory(connectionString);
 
-var dataContextFactory = new DataContextFactory(connectionString);
+await DatabaseInitializer.InitializeAsync(dataContextFactory, cancellationToken: cts.Token);
 
-IUserRepository userRepository = new SqlUserRepository(dataContextFactory);
-IToDoRepository toDoRepository = new SqlToDoRepository(dataContextFactory);
-IToDoListRepository toDoListRepository = new SqlToDoListRepository(dataContextFactory);
-IScenarioContextRepository contextRepository = new InMemoryScenarioContextRepository();
+IGuideUserRepository userRepository = new SqlGuideUserRepository(dataContextFactory);
+IGuideCatalogRepository guideCatalogRepository = new SqlGuideCatalogRepository(dataContextFactory);
 
-IUserService userService = new UserService(userRepository);
-IToDoService toDoService = new ToDoService(settings, toDoRepository);
-IToDoListService toDoListService = new ToDoListService(toDoListRepository);
-IToDoReportService toDoReportService = new ToDoReportService(toDoRepository);
+IGuideUserService userService = new GuideUserService(userRepository);
+IGuideCatalogService guideCatalogService = new GuideCatalogService(guideCatalogRepository);
 
-List<IScenario> scenarios = new()
-{
-    new AddTaskScenario(userService, toDoService, toDoListService),
-    new AddListScenario(userService, toDoListService),
-    new DeleteListScenario(userService, toDoListService, toDoService),
-    new DeleteTaskScenario(toDoService)
-};
-
-var handler = new UpdateHandler(userService, toDoService, toDoListService, toDoReportService, scenarios, contextRepository, cts);
+var handler = new UpdateHandler(userService, guideCatalogService);
 var bot = new TelegramBotClient(token: token, cancellationToken: cts.Token);
-
-var backgroundTaskRunner = new BackgroundTaskRunner();
-backgroundTaskRunner.AddTask(new ResetScenarioBackgroundTask(
-    TimeSpan.FromHours(1),
-    contextRepository,
-    bot));
 
 try
 {
-    await bot.SetMyCommands(
-            [.. commands.Select(c =>
-                new BotCommand
-                {
-                    Command = c.Name.TrimStart('/'),
-                    Description = c.Description
-                })
-            ]
-        );
-
-    backgroundTaskRunner.StartTasks(cts.Token);
+    await bot.SetMyCommands(commands, cancellationToken: cts.Token);
     bot.StartReceiving(handler, cancellationToken: cts.Token);
-    Console.WriteLine("Нажмите клавишу A для выхода");
 
-    var keyInfo = Console.ReadKey(intercept: true);
+    var me = await bot.GetMe(cts.Token);
+    Console.WriteLine($"{me.FirstName} запущен. Нажмите Ctrl+C для выхода.");
 
-    if (keyInfo.Key == ConsoleKey.A)
+    Console.CancelKeyPress += (_, eventArgs) =>
     {
-        Console.WriteLine("Выход из программы...");
+        eventArgs.Cancel = true;
         cts.Cancel();
-        await backgroundTaskRunner.StopTasks(cts.Token);
-        await Task.Delay(500);
+    };
 
-        return;
-    }
-    else
-    {
-        var me = await bot.GetMe(cts.Token);
-        Console.WriteLine($"{me.FirstName} запущен!");
-        await Task.Delay(-1);
-    }
+    await Task.Delay(Timeout.Infinite, cts.Token);
+}
+catch (TaskCanceledException)
+{
 }
 catch (Exception ex)
 {
